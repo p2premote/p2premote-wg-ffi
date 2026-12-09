@@ -7,7 +7,16 @@
 //
 // Lifecycle:
 //  1. Android side calls VpnService.establish() to get a TUN fd.
-//  2. Android calls WgStart(fd, privateKeyHex, listenPort) to start WG.
+//  2. Android calls WgStartWithBorrowedTunFd(fd, privateKeyHex, listenPort) to
+//     start WG. The name states the ownership semantics: the caller's fd is
+//     borrowed only to be duplicated. Go owns and closes only the copy: an
+//     internal startup failure closes the copy before returning the error, and
+//     the success path keeps it alive until WgStop. The original fd stays owned
+//     by the Java side, which closes it as soon as the wgStart call returns,
+//     whatever the result. Neither side ever closes the other's fd (review C3
+//     ownership contract). The explicit name is also a compile-time tripwire:
+//     Java code bound against an older AAR (where the entry is wgStart) fails
+//     to compile, forcing the AAR to be rebuilt together with this source.
 //  3. Android calls WgAddPeer(...) for each peer.
 //  4. Android polls WgPeerLastHandshake(peerPubkeyHex) until > 0 (handshake OK).
 //  5. On teardown Android calls WgStop().
@@ -54,15 +63,24 @@ func newAndroidTun(fd int, mtu int) (*androidTun, error) {
 	if mtu <= 0 {
 		mtu = 1280
 	}
-	// Wrap the Android VpnService fd directly. Closing this os.File closes the
-	// underlying fd; Android's VpnService teardown should happen after WgStop.
+	// Wrap a fd already duplicated by WgStartWithBorrowedTunFd (see the ownership
+	// contract in the package doc). Closing this os.File closes Go's copy only;
+	// the original fd handed over by Java belongs to the Java side and is closed
+	// there.
 	f := os.NewFile(uintptr(fd), "android-tun")
+	// No synthetic EventUp is pre-queued here (review round 3, blocker 2):
+	// wireguard-go's RoutineTUNEventReader calls dev.Up() asynchronously on
+	// EventUp and DISCARDS the error, racing the explicit IpcSet/Up sequence
+	// below — the device could bind a random port before listen_port is
+	// configured (BindUpdate zeroes the port on a failed rebind). The device
+	// is now brought up solely by the explicit dev.Up() after IpcSet
+	// configuration completes; the events channel stays idle until Close
+	// (RoutineTUNEventReader simply blocks on it and exits when it closes).
 	t := &androidTun{
 		f:      f,
 		mtu:    mtu,
 		events: make(chan wgTun.Event, 8),
 	}
-	t.events <- wgTun.EventUp
 	return t, nil
 }
 
@@ -110,9 +128,8 @@ func (t *androidTun) BatchSize() int { return 1 }
 // ============ WG device singleton ============
 
 var (
-	wgMu     sync.Mutex
-	wgDev    *device.Device
-	wgTunDev *androidTun
+	wgMu  sync.Mutex
+	wgDev *device.Device
 )
 
 // WgResult is the common return type.
@@ -121,17 +138,26 @@ type WgResult struct {
 	Error string
 }
 
-// WgStart creates a WG userspace device bound to an Android TUN fd.
+// WgStartWithBorrowedTunFd creates a WG userspace device bound to an Android
+// TUN fd. "Borrowed" states the contract: the fd is borrowed only to be
+// duplicated; Go never closes it.
+//
+// Ownership: Go duplicates tunFd and takes responsibility for closing the copy
+// on every path: a startup failure closes the copy before returning the error,
+// and the success path closes it in WgStop. The caller keeps the original fd
+// and closes it once this call returns, whatever the result.
 //
 // Parameters:
-//   - tunFd: the fd from VpnService.establish()
+//   - tunFd: the fd from VpnService.establish(); duplicated internally, never closed by Go
 //   - privateKeyHex: WG private key in hex (64 hex chars)
 //   - listenPort: WG UDP listen port (51820); WG receives from the punch-native forwarder
 //   - mtu: TUN MTU (recommend 1280)
-func WgStart(tunFd int, privateKeyHex string, listenPort, mtu int) *WgResult {
+func WgStartWithBorrowedTunFd(tunFd int, privateKeyHex string, listenPort, mtu int) *WgResult {
 	wgMu.Lock()
 	defer wgMu.Unlock()
 
+	// Failures below this guard happen before Go takes ownership of any fd:
+	// the original fd stays the caller's (Java's) responsibility to close.
 	if wgDev != nil {
 		return &WgResult{Error: "wg device already running; call WgStop first"}
 	}
@@ -141,15 +167,32 @@ func WgStart(tunFd int, privateKeyHex string, listenPort, mtu int) *WgResult {
 		return &WgResult{Error: "invalid private key hex: " + err.Error()}
 	}
 
-	t, err := newAndroidTun(tunFd, mtu)
+	// Ownership contract (review C3): duplicate the fd instead of wrapping the
+	// caller's fd directly. The old code wrapped the original fd, so every
+	// startup-failure branch below closed it while Java's cleanupNative still
+	// believed it owned the fd: a double-close. From the successful dup on,
+	// Go owns the copy and is the only party closing it.
+	dupFd, err := dupTunFd(tunFd)
 	if err != nil {
+		return &WgResult{Error: "failed to duplicate tun fd: " + err.Error()}
+	}
+
+	t, err := newAndroidTun(dupFd, mtu)
+	if err != nil {
+		// Defensive: with dupFd >= 0 and a defaulted mtu this cannot fail; if it
+		// ever does, close the copy so the duplicated fd never leaks.
+		closeTunFd(dupFd)
 		return &WgResult{Error: "failed to create tun: " + err.Error()}
 	}
 
 	logger := device.NewLogger(device.LogLevelVerbose, "libwg")
 	dev := device.NewDevice(wgTun.Device(t), conn.NewDefaultBind(), logger)
+	// Review round 2 (item 6): every failure branch below relies solely on
+	// dev.Close(), which closes the underlying tun (Go's copy) internally and
+	// is idempotent. The separate t.Close() calls were a redundant second
+	// shutdown path for the same copy.
 	if err := dev.SetPrivateKey(sk); err != nil {
-		t.Close()
+		dev.Close()
 		return &WgResult{Error: "failed to set private key: " + err.Error()}
 	}
 
@@ -157,18 +200,15 @@ func WgStart(tunFd int, privateKeyHex string, listenPort, mtu int) *WgResult {
 	conf := fmt.Sprintf("listen_port=%d\n", listenPort)
 	if err := dev.IpcSet(conf); err != nil {
 		dev.Close()
-		t.Close()
 		return &WgResult{Error: "failed to set listen_port: " + err.Error()}
 	}
 
 	if err := dev.Up(); err != nil {
 		dev.Close()
-		t.Close()
 		return &WgResult{Error: "failed to bring up device: " + err.Error()}
 	}
 
 	wgDev = dev
-	wgTunDev = t
 	return &WgResult{OK: true}
 }
 
@@ -282,7 +322,9 @@ func WgPeerTransferBytes(peerPubkeyHex string) *WgTransferStats {
 	return &WgTransferStats{OK: true, RxBytes: rx, TxBytes: tx}
 }
 
-// WgStop tears down the WG device and closes the TUN.
+// WgStop tears down the WG device and closes Go's duplicated TUN copy. The
+// original fd handed to WgStartWithBorrowedTunFd was never Go's to close; the
+// Java side owns it and closes it after the wgStart call returns.
 func WgStop() *WgResult {
 	wgMu.Lock()
 	defer wgMu.Unlock()
@@ -290,12 +332,11 @@ func WgStop() *WgResult {
 	if wgDev == nil {
 		return &WgResult{OK: true}
 	}
+	// dev.Close() closes the underlying tun (Go's duplicated copy) internally
+	// and is idempotent; the former wgTunDev field and its second Close were a
+	// redundant shutdown path for the same copy (review round 3, item 3).
 	wgDev.Close()
 	wgDev = nil
-	if wgTunDev != nil {
-		wgTunDev.Close()
-		wgTunDev = nil
-	}
 	return &WgResult{OK: true}
 }
 
